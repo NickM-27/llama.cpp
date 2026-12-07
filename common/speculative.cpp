@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1077,6 +1078,7 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
+        const auto source = llama_model_dflash_layer_input(llama_get_model(ctx_tgt), model_dft);
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1116,7 +1118,7 @@ protected:
 
         // turn on extraction of the target layers' input embeddings
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_source(ctx_tgt, (uint32_t) target_layer_ids[k], source);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
