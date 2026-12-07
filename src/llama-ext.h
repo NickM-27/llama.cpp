@@ -35,6 +35,9 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// Enable the target layer inputs used by this DFlash draft.
+LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
