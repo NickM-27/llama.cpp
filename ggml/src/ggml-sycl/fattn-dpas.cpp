@@ -210,7 +210,8 @@ struct fa_dpas_params {
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
 // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8>
+// KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool KR>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
@@ -302,7 +303,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
-                const int32_t *    rows = p.kv_rows ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
+                [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
 
                 // O^T: lane = query row, element m = head dim
                 fa_dpas_float8 o[NR16][XT];
@@ -317,24 +318,26 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int vb  = (DPS * w) / QK4_0;
                 const int vd0 = (DPS * w) % QK4_0;
 
-                auto kv_row = [&](int j) -> int {
-                    if (j >= k_end) {
-                        return rows ? 0 : k_begin;
+                // the K/V row of key j and whether it is a real key. Keys past k_end repeat key k_begin
+                // (kv_rows: keys past k_end and padding read row 0); their scores are -inf.
+                auto kv_row = [&](int j, bool & jv) -> int {
+                    if constexpr (KR) {
+                        const int r = j < k_end ? rows[j] : -1;
+                        jv          = r >= 0;
+                        return jv ? r : 0;
+                    } else {
+                        jv = j < k_end;
+                        return jv ? j : k_begin;
                     }
-                    if (!rows) {
-                        return j;
-                    }
-                    const int r = rows[j];
-                    return r >= 0 ? r : 0;
                 };
 
-                // keys past k_end repeat key k_begin (or row 0 for kv_rows), their scores are -inf
                 auto stage = [&](const char * base, int64_t nb, int t0) {
                     if constexpr (ST == 2) {
                         for (int e = tid; e < TK * RW; e += FA_DPAS_WG) {
                             const int key = e / RW;
                             const int q   = e - key * RW;
-                            const int j   = kv_row(t0 + key);
+                            bool      jv;
+                            const int j   = kv_row(t0 + key, jv);
                             sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
                         }
                         return;
@@ -349,7 +352,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         if (e < NV) {
                             const int key = e / RV;
                             const int q   = e - key * RV;
-                            const int j   = kv_row(t0 + key);
+                            bool      jv;
+                            const int j   = kv_row(t0 + key, jv);
                             v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
                         }
                     }
@@ -392,9 +396,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
                         const int j = t0 + e / NL;
                         if (j < k_end) {
-                            const int jr = rows ? rows[j] : j;
-                            if (jr >= 0) {
-                                char * pa = const_cast<char *>(base) + (int64_t) jr * nb + (e % NL) * 64;
+                            if constexpr (KR) {
+                                const int jr = rows[j];
+                                if (jr >= 0) {
+                                    char * pa = const_cast<char *>(base) + (int64_t) jr * nb + (e % NL) * 64;
+                                    sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                                }
+                            } else {
+                                char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
                                 sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
                             }
                         }
@@ -414,9 +423,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const int  kg = job % KG;
                         const int  ch = job / KG;
                         const int  j  = t0 + kg * 16 + lane;
-                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
-                        const bool jv = jr >= 0;
-                        const char *     kb = Kh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb11;
+                        bool       jv;
+                        const int  jr = kv_row(j, jv);
+                        const char *     kb = Kh + (int64_t) jr * p.nb11;
                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
                         fa_dpas_float8 s[TC];
@@ -517,9 +526,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 #pragma unroll 1
                     for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
                         const int  j  = t0 + kg * 16 + lane;
-                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
-                        const bool jv = jr >= 0;
-                        const char *     vbp = Vh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb21;
+                        bool       jv;
+                        const int  jr = kv_row(j, jv);
+                        const char *     vbp = Vh + (int64_t) jr * p.nb21;
                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
                         uint32_t wv[NQ + 1];
@@ -654,10 +663,19 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     dpct::queue_ptr stream = ctx.stream();
     // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && ne11 >= 4096) {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
+    const bool lg = NR16 == 2 && ne11 >= 4096;
+    if (kv_rows) {
+        if (lg) {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, true>(p, nkvh, ne03, stream);
+        } else {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, true>(p, nkvh, ne03, stream);
+        }
     } else {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
+        if (lg) {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, false>(p, nkvh, ne03, stream);
+        } else {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, false>(p, nkvh, ne03, stream);
+        }
     }
 
     if (nsplit > 1) {
