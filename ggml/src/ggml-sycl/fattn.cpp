@@ -150,11 +150,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
-    const bool kv_rows_gather_ok = !kv_rows || (
-        K->nb[0] == ggml_type_size(K->type) &&
-        V->nb[0] == ggml_type_size(V->type) &&
-        ggml_row_size(K->type, K->ne[0]) % sizeof(uint32_t) == 0 &&
-        ggml_row_size(V->type, V->ne[0]) % sizeof(uint32_t) == 0);
+    const bool kv_rows_gather_ok = !kv_rows || ggml_sycl_fattn_can_gather_kv(K, V);
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -321,46 +317,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-// Gather listed K/V rows into a contiguous [D, n_kv, n_head, n_slices] buffer for prefill kernels
-// (oneDNN / MKL) that cannot index K/V indirectly. Padding entries (row < 0) are zeroed.
-static void fattn_gather_kv_rows(sycl::queue * stream,
-                                 const uint8_t * __restrict__ src,
-                                 uint8_t * __restrict__ dst,
-                                 const int32_t * __restrict__ rows,
-                                 const size_t row_size,
-                                 const size_t src_nb1,
-                                 const size_t src_nb2,
-                                 const int64_t n_kv,
-                                 const int64_t n_head,
-                                 const int64_t n_slices) {
-    GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
-    const size_t words         = row_size / sizeof(uint32_t);
-    const size_t n_head_slices = (size_t) (n_slices * n_head);
-
-    stream->parallel_for(
-        sycl::range<3>(n_head_slices, (size_t) n_kv, words),
-        [=](sycl::id<3> id) {
-            const int64_t hs   = (int64_t) id[0];
-            const int64_t s    = hs / n_head;
-            const int64_t h    = hs % n_head;
-            const int64_t slot = (int64_t) id[1];
-            const size_t  w    = id[2];
-
-            const int32_t r = rows[s * n_kv + slot];
-            uint32_t * dst_row =
-                (uint32_t *) (dst + ((size_t) (hs * n_kv + slot)) * row_size);
-
-            if (r < 0) {
-                dst_row[w] = 0;
-                return;
-            }
-
-            const uint32_t * src_row =
-                (const uint32_t *) (src + (size_t) r * src_nb1 + (size_t) h * src_nb2);
-            dst_row[w] = src_row[w];
-        });
-}
-
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
@@ -418,47 +374,22 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     }
 
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+    // oneDNN and MKL cannot read K/V through kv_rows: copy the listed rows to contiguous K/V
     if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
         const ggml_tensor * kv_rows  = dst->src[5];
+        const int32_t *     rows     = (const int32_t *) kv_rows->data;
         const int64_t       n_kv     = kv_rows->ne[0];
         const int64_t       n_slices = kv_rows->ne[1];
-        const int64_t       n_head_k = K->ne[2];
-        const int64_t       n_head_v = V->ne[2];
-        const size_t        k_row    = ggml_row_size(K->type, K->ne[0]);
-        const size_t        v_row    = ggml_row_size(V->type, V->ne[0]);
 
         dpct::queue_ptr stream = ctx.stream();
-        ggml_sycl_pool_alloc<uint8_t> k_alloc(ctx.pool(), (size_t) n_slices * n_head_k * n_kv * k_row);
-        ggml_sycl_pool_alloc<uint8_t> v_alloc(ctx.pool(), (size_t) n_slices * n_head_v * n_kv * v_row);
+        ggml_sycl_pool_alloc<uint8_t> k_alloc(ctx.pool(), (size_t) n_slices * K->ne[2] * n_kv * ggml_row_size(K->type, K->ne[0]));
+        ggml_sycl_pool_alloc<uint8_t> v_alloc(ctx.pool(), (size_t) n_slices * V->ne[2] * n_kv * ggml_row_size(V->type, V->ne[0]));
 
-        fattn_gather_kv_rows(stream, (const uint8_t *) K->data, k_alloc.get(),
-                             (const int32_t *) kv_rows->data, k_row, K->nb[1], K->nb[2],
-                             n_kv, n_head_k, n_slices);
-        fattn_gather_kv_rows(stream, (const uint8_t *) V->data, v_alloc.get(),
-                             (const int32_t *) kv_rows->data, v_row, V->nb[1], V->nb[2],
-                             n_kv, n_head_v, n_slices);
+        ggml_sycl_fattn_gather_rows(stream, K, k_alloc.get(), rows, nullptr, n_kv, n_slices);
+        ggml_sycl_fattn_gather_rows(stream, V, v_alloc.get(), rows, nullptr, n_kv, n_slices);
 
-        ggml_tensor K_g = *K;
-        K_g.data      = k_alloc.get();
-        K_g.ne[1]     = n_kv;
-        K_g.ne[3]     = n_slices;
-        K_g.nb[0]     = ggml_type_size(K->type);
-        K_g.nb[1]     = k_row;
-        K_g.nb[2]     = (size_t) n_kv * k_row;
-        K_g.nb[3]     = (size_t) n_head_k * n_kv * k_row;
-        K_g.view_src  = nullptr;
-        K_g.view_offs = 0;
-
-        ggml_tensor V_g = *V;
-        V_g.data      = v_alloc.get();
-        V_g.ne[1]     = n_kv;
-        V_g.ne[3]     = n_slices;
-        V_g.nb[0]     = ggml_type_size(V->type);
-        V_g.nb[1]     = v_row;
-        V_g.nb[2]     = (size_t) n_kv * v_row;
-        V_g.nb[3]     = (size_t) n_head_v * n_kv * v_row;
-        V_g.view_src  = nullptr;
-        V_g.view_offs = 0;
+        ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, k_alloc.get(), n_kv, n_slices);
+        ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, v_alloc.get(), n_kv, n_slices);
 
         ggml_tensor dst_g = *dst;
         dst_g.src[1] = &K_g;
@@ -591,11 +522,12 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const bool V_is_K_view = V->view_src &&
         (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
+    // gathered K/V is only staged by oneDNN and its TILE fallback, which run with one slice (Q->ne[3] == 1)
     const ggml_tensor * kv_rows = dst->src[5];
     const size_t k_nelem = std::max((size_t) ggml_nelements(K),
-        kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] * kv_rows->ne[1] : 0);
+        kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] : 0);
     const size_t v_nelem = std::max((size_t) ggml_nelements(V),
-        kv_rows ? (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2] * kv_rows->ne[1] : 0);
+        kv_rows ? (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2] : 0);
 
     size_t need_K = 0, need_V = 0, need_Q = 0, need_out = 0, need_scale = 0;
     if (onednn_supported) {

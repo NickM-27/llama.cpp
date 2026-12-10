@@ -662,20 +662,23 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
-    // the large register file pays off for 32-row launches from about 4K keys
-    const bool lg = NR16 == 2 && ne11 >= 4096;
-    if (kv_rows) {
-        if (lg) {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, true>(p, nkvh, ne03, stream);
+    auto launch = [&](auto lg) {
+        constexpr bool LG = decltype(lg)::value;
+        if (kv_rows) {
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, true>(p, nkvh, ne03, stream);
         } else {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, true>(p, nkvh, ne03, stream);
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, false>(p, nkvh, ne03, stream);
+        }
+    };
+    // the large register file pays off for 32-row launches from about 4K keys
+    if constexpr (NR16 == 2) {
+        if (ne11 >= 4096) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
         }
     } else {
-        if (lg) {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, false>(p, nkvh, ne03, stream);
-        } else {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, false>(p, nkvh, ne03, stream);
-        }
+        launch(std::false_type{});
     }
 
     if (nsplit > 1) {
