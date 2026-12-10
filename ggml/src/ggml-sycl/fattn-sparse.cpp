@@ -78,25 +78,21 @@ void ggml_sycl_fattn_gather_rows(dpct::queue_ptr stream, const ggml_tensor * src
     const size_t    nb2    = src->nb[2];
     const uint8_t * data   = (const uint8_t *) src->data;
 
+    // slices are looped over: taking slice and head from one flat index needs a 64-bit division per item
     stream->parallel_for(
-        sycl::range<3>((size_t) (n_slices * n_head), (size_t) n_rows, words),
+        sycl::range<3>((size_t) n_head, (size_t) n_rows, words),
         [=](sycl::id<3> id) {
-            const int64_t hs   = (int64_t) id[0];
-            const int64_t s    = hs / n_head;
-            const int64_t h    = hs % n_head;
+            const int64_t h    = (int64_t) id[0];
             const int64_t slot = (int64_t) id[1];
             const size_t  w    = id[2];
+            const bool    pad  = count && slot >= (int64_t) *count;
 
-            uint32_t * dst_row = (uint32_t *) (dst + ((size_t) (hs * n_rows + slot)) * row_size);
+            for (int64_t s = 0; s < n_slices; ++s) {
+                uint32_t *    dst_row = (uint32_t *) (dst + ((size_t) ((s * n_head + h) * n_rows + slot)) * row_size);
+                const int32_t r       = pad ? -1 : rows[s * n_rows + slot];
 
-            const int32_t r = count && slot >= (int64_t) *count ? -1 : rows[s * n_rows + slot];
-            if (r < 0) {
-                dst_row[w] = 0;
-                return;
+                dst_row[w] = r < 0 ? 0 : ((const uint32_t *) (data + (size_t) r * nb1 + (size_t) h * nb2))[w];
             }
-
-            const uint32_t * src_row = (const uint32_t *) (data + (size_t) r * nb1 + (size_t) h * nb2);
-            dst_row[w] = src_row[w];
         });
 }
 
