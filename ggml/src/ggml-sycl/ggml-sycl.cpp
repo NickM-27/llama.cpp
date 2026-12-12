@@ -6340,6 +6340,12 @@ static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_ten
     }
 }
 
+// internal ops are custom ops without a function, see ggml_custom_4d
+static bool ggml_sycl_is_top_k_rows(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
+}
+
 static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) try {
     GGML_SYCL_DEBUG("[SYCL] ggml_sycl_compute_forward: dst=%s, op=%s\n", dst->name, ggml_op_name(dst->op));
     if (!g_sycl_loaded) return false;
@@ -6659,6 +6665,12 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_sycl_op_top_k_mask(ctx, dst);
+            break;
+        case GGML_OP_CUSTOM:
+            if (!ggml_sycl_is_top_k_rows(dst)) {
+                return false;
+            }
+            ggml_sycl_op_top_k_rows(ctx, dst);
             break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
@@ -8047,6 +8059,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         }
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_CUSTOM:
+            // top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
+            return ggml_sycl_is_top_k_rows(op) &&
+                op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+                (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32) &&
+                (op->src[2] == nullptr || op->src[2]->type == GGML_TYPE_I32) &&
+                (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_I32) &&
+                (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1) <= 32;
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
         case GGML_OP_ACC:
