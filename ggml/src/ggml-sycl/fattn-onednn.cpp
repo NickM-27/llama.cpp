@@ -12,9 +12,6 @@
 #include "fattn-tile.hpp"
 #include "convert.hpp"
 
-// set minimum query length to treat as prefill (32)
-#define GGML_SYCL_FA_ONEDNN_MIN_Q 32
-
 bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
         return false;
@@ -123,7 +120,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         return false;
     }
     // Prefill only.
-    if (use_shape_limit && Q->ne[1] < GGML_SYCL_FA_ONEDNN_MIN_Q) {
+    if (use_shape_limit && Q->ne[1] < g_ggml_sycl_fa_onednn_min_q) {
         return false;
     }
     return true;
