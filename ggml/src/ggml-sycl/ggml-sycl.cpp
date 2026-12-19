@@ -5259,13 +5259,44 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     }
 }
 
-static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
-    return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
-           ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
-           dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-           // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
-           // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+// true when src0 can run the XMX multi-column MMVQ kernel once reordered
+static bool can_use_xmx_batch_shape(int device, const ggml_tensor * src0, const ggml_tensor * src1) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(src0->type) || !extra) {
+        return false;
+    }
+    if (src1->ne[1] > g_ggml_sycl_xmx_max_cols || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] % QK_K != 0 || (src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src0->ne[0] < 4 * QK_K)) {
+        return false;
+    }
+    return !ggml_backend_buffer_is_sycl_split(src0->buffer) && ((uintptr_t) src0->data % 64 == 0);
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    return false;
+#endif // GGML_SYCL_MMVQ_HAS_XMX
+}
+
+static bool should_reorder_tensor(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
+    if (!g_ggml_sycl_enable_optimize || !ctx.opt_feature.reorder || dst->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    // ne[1] <= 8 bootstraps reorder for all MMVQ types; wider XMX batches bootstrap reorder for XMX types
+    return src1->ne[1] <= MMVQ_MAX_BATCH_SIZE ||
+           (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            can_use_xmx_batch_shape(ctx.device, src0, src1));
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
@@ -5369,9 +5400,7 @@ static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_
 static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_tensor * src1) {
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
-           extra->optimized_feature.reorder && src1->ne[1] <= g_ggml_sycl_xmx_max_cols && src1->ne[2] == 1 &&
-           src1->ne[3] == 1;
+    return can_use_xmx_batch_shape(device, src0, src1) && extra->optimized_feature.reorder;
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(src0);
@@ -5443,6 +5472,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // dmmv may convert src1 to f16 in this build [TAG_GGML_PREC]
     use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
 #endif
+
+    // reorder before checking XMX eligibility so wide first calls (e.g. spec verify) do not miss XMX
+    if (src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        can_use_xmx_batch_shape(ctx.device, src0, src1)) {
+        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+    }
 
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
@@ -7419,6 +7454,13 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
             opt_for_reorder_id(ctx, node->src[0]);
+        }
+        // reorder wide XMX dense weights before recording, so mul_mat_uses_onednn() sees the final layout
+        // and the reorder never runs inside a recorded graph
+        if (node_op == GGML_OP_MUL_MAT && node->src[1]->ne[1] > MMVQ_MAX_BATCH_SIZE &&
+            node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            can_use_xmx_batch_shape(ctx->device, node->src[0], node->src[1])) {
+            opt_for_reorder(ctx, node->src[0], node->src[1], node, mul_mat_algo::MMVQ);
         }
 
         switch (node_op) {
